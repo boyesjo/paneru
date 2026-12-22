@@ -318,6 +318,7 @@ fn cancel_resize_intent(
     for InputEvent(event) in inputs.read() {
         interrupted |= match &event {
             Event::Swipe { .. }
+            | Event::SwipeWithVelocity { .. }
             | Event::Scroll { .. }
             | Event::VerticalSwipe { .. }
             | Event::VerticalScrollTick { .. }

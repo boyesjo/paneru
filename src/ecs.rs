@@ -671,6 +671,9 @@ pub struct Scrolling {
     pub last_event: Duration,
     /// Raw trackpad swipes can pull the strip past a bound and spring back.
     pub(super) rubber_band: bool,
+    /// How fast a client's own glide slows, a second, in place of the
+    /// configured deceleration; set from its lift.
+    pub(super) decay: Option<f64>,
     pub(super) ends: Option<(f64, f64)>,
 }
 
@@ -1618,6 +1621,7 @@ mod tests {
                     is_user_swiping: false,
                     last_event: Duration::from_secs(1),
                     rubber_band: false,
+                    decay: None,
                     ends: None,
                 });
             }),

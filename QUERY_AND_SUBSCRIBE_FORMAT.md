@@ -362,3 +362,31 @@ work can continue after it arrives. Subscribe for changes to the shared layout.
 Send `"AwaitLayout"` to wait until layout motion is idle (up to two seconds).
 Paneru replies with `"LayoutWaitComplete"` both when motion settles and when the
 two-second timeout expires.
+
+## Client input
+
+These requests let a client that draws its own switcher or overview take input
+from Paneru. They are fire-and-forget. The two holds last for the given number
+of milliseconds, ten seconds at most, so a client renews them while it is up and
+they run out by themselves if it dies. Sending `0` ends a hold.
+
+```json
+{"HoldKeys":1000}
+{"InstantMoves":1000}
+{"Swipe":{"delta":-0.02,"fingers":3,"fresh":true,"velocity":-1.5}}
+{"Swipe":{"delta":0.0,"fingers":3,"fresh":false,"velocity":-1.5,"decay":4.0}}
+```
+
+- `HoldKeys` lets key presses that match a binding, and scrolls with the
+  `[swipe.scroll]` modifier held, through to the frontmost app.
+- `InstantMoves` moves and resizes windows at once instead of animating them.
+- `Swipe` moves the strip by one trackpad frame. Set `fresh` on the first frame.
+  Without `velocity`, `delta` is a raw touchpad step and is handled like one of
+  Paneru's own, and the strip stops when the frames stop. With `velocity`,
+  `delta` is in viewport widths and `velocity` in viewport widths per second,
+  both scaled by the configured `sensitivity`. Adding `decay` says the fingers
+  have lifted: the strip glides on from `velocity`, slowing at that rate per
+  second. A `decay` needs a `velocity` and must be positive, otherwise the frame
+  is dropped. Frames are also ignored when `fingers` isn't the configured
+  `[swipe.gesture]` `fingers_count`, with `paging = true`, or on a full-screen
+  Space.

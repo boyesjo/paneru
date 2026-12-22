@@ -327,6 +327,16 @@ pub enum Event {
     /// A client wants windows moved at once for this long from now, or
     /// animated again with zero: [`InstantMoves`](crate::ecs::systems::InstantMoves).
     InstantMoves(std::time::Duration),
+
+    /// A client's swipe that it shapes itself: the step, and the speed the
+    /// strip goes on at; with `decay`, the fingers have lifted and the strip
+    /// glides, slowing by that much a second.
+    SwipeWithVelocity {
+        delta: f64,
+        fingers: usize,
+        velocity: f64,
+        decay: Option<f64>,
+    },
 }
 
 /// `EventSender` is a thin wrapper around a `std::sync::mpsc::Sender` for `Event`s.
@@ -351,6 +361,7 @@ impl Event {
                 | Event::MouseMoved { .. }
                 | Event::CancelDrag
                 | Event::Swipe { .. }
+                | Event::SwipeWithVelocity { .. }
                 | Event::VerticalSwipe { .. }
                 | Event::VerticalScrollTick { .. }
                 | Event::Scroll { .. }

@@ -131,6 +131,14 @@ impl CommandReader {
                 send(&events, Event::InstantMoves(hold_span(millis)));
             }
 
+            Request::Swipe {
+                delta,
+                fingers,
+                fresh,
+                velocity,
+                decay,
+            } => dispatch_swipe(&events, delta, fingers, fresh, velocity, decay),
+
             Request::Subscribe => {
                 if let Some(subscriber) = subscriber {
                     send(
@@ -209,8 +217,52 @@ fn answer(
         .detach();
 }
 
+fn dispatch_swipe(
+    events: &EventSender,
+    delta: f64,
+    fingers: u8,
+    fresh: bool,
+    velocity: Option<f64>,
+    decay: Option<f64>,
+) {
+    // A step that isn't a finite number, or a decay without velocity, would
+    // leave the strip nowhere or drop the decay silently.
+    if !delta.is_finite()
+        || velocity.is_some_and(|v| !v.is_finite())
+        || decay.is_some_and(|d| !(d.is_finite() && d > 0.0))
+        || (velocity.is_none() && decay.is_some())
+    {
+        warn!(
+            "a client's swipe step {delta}, velocity {velocity:?} or decay {decay:?} is invalid: dropped"
+        );
+        return;
+    }
+    if fresh {
+        send(events, Event::TouchpadDown);
+    }
+    let fingers = fingers.into();
+    send(
+        events,
+        match velocity {
+            Some(velocity) => Event::SwipeWithVelocity {
+                delta,
+                fingers,
+                velocity,
+                decay,
+            },
+            // Only paging reads the travel, which a client's step doesn't carry.
+            None => Event::Swipe {
+                elapsed_secs: None,
+                delta,
+                fingers,
+                distance_cm: 0.0,
+            },
+        },
+    );
+}
+
 #[cfg(test)]
-mod hold_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -218,5 +270,39 @@ mod hold_tests {
         assert_eq!(hold_span(0), Duration::ZERO);
         assert_eq!(hold_span(600), Duration::from_millis(600));
         assert_eq!(hold_span(u32::MAX), MAX_HOLD);
+    }
+
+    #[test]
+    fn dispatch_swipe_rejects_invalid_numbers_and_orphan_decay() {
+        let (sender, events) = EventSender::new();
+        for (delta, velocity, decay) in [
+            (f64::NAN, None, None),
+            (f64::INFINITY, None, None),
+            (0.0, Some(f64::NAN), None),
+            (0.0, Some(1.0), Some(0.0)),
+            (0.0, Some(1.0), Some(-1.0)),
+            (0.0, Some(1.0), Some(f64::INFINITY)),
+            (0.0, None, Some(2.0)),
+        ] {
+            dispatch_swipe(&sender, delta, 3, false, velocity, decay);
+            assert!(
+                events.try_recv().is_err(),
+                "expected drop for delta={delta}, velocity={velocity:?}, decay={decay:?}"
+            );
+        }
+
+        dispatch_swipe(&sender, -0.1, 3, true, Some(-1.5), Some(3.0));
+        assert!(matches!(events.try_recv(), Ok(Event::TouchpadDown)));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::SwipeWithVelocity {
+                delta,
+                fingers: 3,
+                velocity,
+                decay: Some(d),
+            }) if (delta + 0.1).abs() < f64::EPSILON
+                && (velocity + 1.5).abs() < f64::EPSILON
+                && (d - 3.0).abs() < f64::EPSILON
+        ));
     }
 }

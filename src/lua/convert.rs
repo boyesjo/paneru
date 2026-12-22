@@ -271,6 +271,7 @@ impl TryFrom<&Event> for LuaEvent {
             | Event::StateSubscribe { .. }
             | Event::ScriptState { .. }
             | Event::InstantMoves(_)
+            | Event::SwipeWithVelocity { .. }
             | Event::OverviewClick { .. }
             | Event::OverviewScroll { .. }
             | Event::OverviewDismiss
@@ -464,6 +465,7 @@ impl LuaEvent {
             | Event::AwaitLayout { .. }
             | Event::CancelDrag
             | Event::InstantMoves(_)
+            | Event::SwipeWithVelocity { .. }
             | Event::StateQuery { .. }
             | Event::WindowSetQuery { .. }
             | Event::Apply { .. }

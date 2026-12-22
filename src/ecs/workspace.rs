@@ -2188,6 +2188,7 @@ mod tests {
                     is_user_swiping: false,
                     last_event: Duration::ZERO,
                     rubber_band: true,
+                    decay: None,
                     ends: None,
                 },
             ))

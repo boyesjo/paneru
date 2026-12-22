@@ -157,6 +157,31 @@ pub enum Request {
     /// lasts, it runs out by itself should the client die, and after ten
     /// seconds however long was asked for. Fire-and-forget.
     InstantMoves(u32),
+    /// A sideways swipe that a client reads off the trackpad itself, keeping
+    /// its frames from Paneru's own: each frame's step, summed over the
+    /// fingers as Paneru's own tap sums it, and the fingers the swipe began
+    /// with; `fresh` on its first frame, as fingers landing are. With
+    /// `velocity: None`, the strip stops when frames stop (only `TouchpadUp`
+    /// or `velocity` + `decay` glides on). Ignored when `fingers` isn't the
+    /// configured count, or with paging on. Fire-and-forget, a frame at a time.
+    ///
+    /// With `velocity`, the client shapes the swipe itself: `delta` is the
+    /// travel in viewport widths and `velocity` the speed the strip goes on at,
+    /// in viewport widths a second, 0 while the fingers rest. Both are scaled
+    /// by the configured `sensitivity`, without the calibration Paneru applies
+    /// to raw touchpad steps. With `decay` too (requiring `velocity: Some`),
+    /// the fingers have lifted: the strip glides on from `velocity` at once,
+    /// slowing by `decay` a second rather than by the configured deceleration,
+    /// and comes to rest as a swipe does.
+    Swipe {
+        delta: f64,
+        fingers: u8,
+        fresh: bool,
+        #[serde(default)]
+        velocity: Option<f64>,
+        #[serde(default)]
+        decay: Option<f64>,
+    },
 }
 
 /// What a client wants of the script-state store.
@@ -289,6 +314,20 @@ mod tests {
         round_trip(&Request::Subscribe);
         round_trip(&Request::HoldKeys(600));
         round_trip(&Request::InstantMoves(600));
+        round_trip(&Request::Swipe {
+            delta: -0.0125,
+            fingers: 3,
+            fresh: true,
+            velocity: None,
+            decay: None,
+        });
+        round_trip(&Request::Swipe {
+            delta: 0.0,
+            fingers: 3,
+            fresh: false,
+            velocity: Some(-1.5),
+            decay: Some(2.5),
+        });
         round_trip(&Request::ScriptState(ScriptStateRequest::Get {
             key: "pads.term".to_string(),
         }));

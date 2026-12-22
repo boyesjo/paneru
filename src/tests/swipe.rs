@@ -72,3 +72,36 @@ fn a_swipe_or_scroll_leaves_a_fullscreen_window_in_place() {
     harness.advance(Duration::from_millis(20));
     assert_eq!(strip_x_of(&mut harness, FULLSCREEN_WORKSPACE_ID), before);
 }
+
+#[test]
+fn a_clients_swipe_cancels_resize_intent() {
+    use crate::ecs::ResizeAnchor;
+    use crate::tests::harness::{extract_window_set, find_window_entity};
+
+    let mut harness = TestHarness::new().with_windows(2);
+    harness.app.update();
+    let focused = extract_window_set(harness.world())
+        .expect("window set extraction")
+        .focused()
+        .expect("focused window");
+    let entity = find_window_entity(focused, harness.world());
+    harness.world().entity_mut(entity).insert(ResizeAnchor(0));
+    harness.app.update();
+    assert!(harness.world().entity(entity).contains::<ResizeAnchor>());
+
+    harness
+        .world()
+        .write_message::<Event>(Event::SwipeWithVelocity {
+            delta: 0.01,
+            fingers: 3,
+            velocity: 0.0,
+            decay: None,
+        });
+    harness.app.update();
+    harness.app.update();
+
+    assert!(
+        !harness.world().entity(entity).contains::<ResizeAnchor>(),
+        "a client's swipe moves the strip by hand, as Paneru's own does"
+    );
+}

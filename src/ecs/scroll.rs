@@ -370,6 +370,87 @@ fn paging_gesture(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwipeSource {
+    Scroll,
+    Gesture,
+}
+
+#[derive(Default)]
+struct SwipeBatch {
+    total_delta: f64,
+    velocity_samples: VelocitySamples,
+    given: Option<(f64, Option<f64>)>,
+    touchpad_down: bool,
+    touchpad_up: bool,
+    source: Option<SwipeSource>,
+}
+
+impl SwipeBatch {
+    fn collect(messages: &mut MessageReader<InputEvent>, config: &Config) -> Self {
+        let mut batch = Self::default();
+        // Normalization: Touchpad deltas are typically small fractions.
+        // Scroll wheel deltas can be larger. We scale it down slightly
+        // to match the "feel" of a finger swipe.
+        let scroll_scale = scroll_wheel_scale(config.swipe_sensitivity());
+        let matches_fingers = |fingers: usize| {
+            config
+                .swipe_gesture_fingers()
+                .is_some_and(|configured| configured == fingers)
+                && !config.swipe_gesture_paging()
+        };
+
+        for InputEvent(event) in messages.read() {
+            match event {
+                Event::TouchpadDown => {
+                    batch.touchpad_down = true;
+                    batch.touchpad_up = false;
+                    batch.total_delta = 0.0;
+                    batch.velocity_samples = VelocitySamples::default();
+                    batch.given = None;
+                    batch.source = None;
+                }
+                Event::TouchpadUp => {
+                    batch.touchpad_up = true;
+                }
+                Event::Scroll { delta } if delta.is_finite() => {
+                    batch.total_delta += *delta * scroll_scale;
+                    batch.source.get_or_insert(SwipeSource::Scroll);
+                }
+                Event::Swipe {
+                    delta,
+                    fingers,
+                    elapsed_secs,
+                    ..
+                } if delta.is_finite() && matches_fingers(*fingers) => {
+                    batch.touchpad_up = false;
+                    batch.total_delta += delta;
+                    batch.velocity_samples.add(*delta, *elapsed_secs);
+                    batch.given = None;
+                    batch.source = Some(SwipeSource::Gesture);
+                }
+                Event::SwipeWithVelocity {
+                    delta,
+                    fingers,
+                    velocity,
+                    decay,
+                } if delta.is_finite()
+                    && velocity.is_finite()
+                    && decay.is_none_or(|d| d.is_finite() && d > 0.0)
+                    && matches_fingers(*fingers) =>
+                {
+                    batch.touchpad_up = false;
+                    batch.total_delta += delta;
+                    batch.given = Some((*velocity, *decay));
+                    batch.source = Some(SwipeSource::Gesture);
+                }
+                _ => (),
+            }
+        }
+        batch
+    }
+}
+
 #[instrument(level = Level::TRACE, skip_all)]
 fn swipe_gesture(
     mut messages: MessageReader<InputEvent>,
@@ -382,57 +463,28 @@ fn swipe_gesture(
     config: Res<Config>,
     mut commands: Commands,
 ) {
-    let swipe_sensitivity = config.swipe_sensitivity();
-    let mut total_delta = 0.0;
-    let mut velocity_samples = VelocitySamples::default();
-    let mut touchpad_down = false;
-    let mut touchpad_up = false;
-    let mut has_scroll_event = false;
-    let mut has_gesture_event = false;
-
-    // Normalization: Touchpad deltas are typically small fractions.
-    // Scroll wheel deltas can be larger. We scale it down slightly
-    // to match the "feel" of a finger swipe.
-    let scroll_scale = scroll_wheel_scale(swipe_sensitivity);
-
-    for InputEvent(event) in messages.read() {
-        match event {
-            Event::TouchpadDown => {
-                touchpad_down = true;
-                touchpad_up = false;
-                total_delta = 0.0;
-            }
-            Event::TouchpadUp => touchpad_up = true,
-            Event::Scroll { delta } if delta.is_finite() => {
-                total_delta += *delta * scroll_scale;
-                has_scroll_event = true;
-            }
-            Event::Swipe {
-                delta,
-                fingers,
-                elapsed_secs,
-                ..
-            } if delta.is_finite()
-                && config
-                    .swipe_gesture_fingers()
-                    .is_some_and(|fingers_configured| fingers_configured == *fingers)
-                && !config.swipe_gesture_paging() =>
-            {
-                touchpad_up = false;
-                total_delta += delta;
-                velocity_samples.add(*delta, *elapsed_secs);
-                has_scroll_event = true;
-                has_gesture_event = true;
-            }
-            _ => (),
-        }
-    }
+    let mut swipe_sensitivity = config.swipe_sensitivity();
+    let SwipeBatch {
+        total_delta,
+        velocity_samples,
+        given,
+        touchpad_down,
+        touchpad_up,
+        source,
+    } = SwipeBatch::collect(&mut messages, &config);
+    let has_scroll_event = source.is_some();
+    let has_gesture_event = source == Some(SwipeSource::Gesture);
 
     // A full-screen window fills its Space, so there is nothing to scroll.
     if active_display.fullscreen().is_some()
         || (!touchpad_down && !touchpad_up && !has_scroll_event)
     {
         return;
+    }
+
+    // Client deltas are viewport travel, not raw touchpad samples.
+    if given.is_some() {
+        swipe_sensitivity /= crate::config::SWIPE_SENSITIVITY_CALIBRATION;
     }
 
     let (entity, position, scrolling) = &mut *active_workspace;
@@ -465,17 +517,22 @@ fn swipe_gesture(
             .elapsed_secs
             .unwrap_or_else(|| time.delta_secs_f64().max(MIN_STEP_SECS));
         let velocity_sample_valid = velocity_samples.count > 0 && dt > 0.0;
-        let new_velocity = if velocity_sample_valid {
+        let new_velocity = if let Some((velocity, _)) = given {
+            velocity * swipe_sensitivity
+        } else if velocity_sample_valid {
             velocity_samples.delta * swipe_sensitivity / dt
         } else {
             0.0
         };
 
         let rubber_band = has_gesture_event && config.swipe_gesture_rubber_band();
+        let decay = given.and_then(|(_, decay)| decay);
         if let Some(scrolling) = scrolling.as_mut() {
             // Native modifier-scroll events already include macOS momentum.
             // Add synthetic inertia only for raw multi-finger gestures.
-            scrolling.velocity = if velocity_sample_valid {
+            scrolling.velocity = if given.is_some() {
+                new_velocity
+            } else if velocity_sample_valid {
                 // Smoothen gesture velocity changes using EMA.
                 0.3 * new_velocity + 0.7 * scrolling.velocity
             } else if has_gesture_event {
@@ -483,9 +540,10 @@ fn swipe_gesture(
             } else {
                 0.0
             };
-            scrolling.is_user_swiping = true;
+            scrolling.is_user_swiping = decay.is_none();
             scrolling.last_event = time.elapsed();
             scrolling.rubber_band = rubber_band;
+            scrolling.decay = decay;
             scrolling.position +=
                 total_delta * viewport_width * direction_modifier * swipe_sensitivity;
         } else if let Ok(mut entity_commands) = commands.get_entity(*entity) {
@@ -493,9 +551,10 @@ fn swipe_gesture(
                 velocity: new_velocity,
                 position: f64::from(position.0.x)
                     + total_delta * viewport_width * direction_modifier * swipe_sensitivity,
-                is_user_swiping: !touchpad_up,
+                is_user_swiping: !touchpad_up && decay.is_none(),
                 last_event: time.elapsed(),
                 rubber_band,
+                decay,
                 ends: None,
             });
         }
@@ -536,7 +595,8 @@ pub(super) fn swiping_timeout(
 
             // Under exponential decay, velocity / decay_rate is the total
             // distance still to come. A short frame says nothing about that.
-            let remaining_px = scroll.velocity.abs() * viewport_width / config.swipe_deceleration();
+            let decay_rate = scroll.decay.unwrap_or_else(|| config.swipe_deceleration());
+            let remaining_px = scroll.velocity.abs() * viewport_width / decay_rate;
             let remove = scroll.past_end().is_none()
                 && (!remaining_px.is_finite() || remaining_px < MIN_VELOCITY_PX);
             if remove {
@@ -570,7 +630,7 @@ fn apply_inertia(
             // Unbounded on purpose: decay is monotonic toward zero, so a long
             // frame can only shed more momentum, never overshoot. After a stall
             // that is what we want.
-            let decay_rate = config.swipe_deceleration();
+            let decay_rate = scroll.decay.unwrap_or_else(|| config.swipe_deceleration());
             scroll.velocity *= (-decay_rate * dt).exp();
         } else {
             scroll.velocity = 0.0;
@@ -1053,6 +1113,7 @@ mod rubber_band_tests {
                     is_user_swiping: true,
                     last_event: Duration::ZERO,
                     rubber_band: true,
+                    decay: None,
                     ends: Some((-400.0, 0.0)),
                 },
             ))
@@ -1095,5 +1156,208 @@ mod rubber_band_tests {
             );
             assert!((position - ends.0).abs() < f64::EPSILON && speed.abs() < f64::EPSILON);
         }
+    }
+
+    #[test]
+    fn swipe_batch_resets_given_velocity_on_touchpad_down_and_plain_swipe() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::ecs::world::World;
+
+        let config = Config::try_from("[swipe.gesture]\nfingers_count = 3\n").unwrap();
+        let mut world = World::new();
+        world.insert_resource(config);
+        world.init_resource::<bevy::ecs::message::Messages<InputEvent>>();
+
+        let collect = |world: &mut World, events: Vec<Event>| -> SwipeBatch {
+            let mut msgs = world.resource_mut::<bevy::ecs::message::Messages<InputEvent>>();
+            msgs.clear();
+            for event in events {
+                msgs.write(InputEvent(event));
+            }
+            world
+                .run_system_once(
+                    |mut reader: MessageReader<InputEvent>, config: Res<Config>| {
+                        SwipeBatch::collect(&mut reader, &config)
+                    },
+                )
+                .unwrap()
+        };
+
+        let swipe_vel = |delta, velocity, decay| Event::SwipeWithVelocity {
+            delta,
+            fingers: 3,
+            velocity,
+            decay: Some(decay),
+        };
+
+        let batch = collect(
+            &mut world,
+            vec![
+                swipe_vel(-0.1, -2.0, 4.0),
+                Event::TouchpadDown,
+                Event::Swipe {
+                    delta: 0.05,
+                    fingers: 3,
+                    elapsed_secs: Some(0.01),
+                    distance_cm: 0.0,
+                },
+            ],
+        );
+        assert!(batch.touchpad_down);
+        assert_eq!(batch.given, None);
+        assert!((batch.total_delta - 0.05).abs() < f64::EPSILON);
+
+        let batch = collect(
+            &mut world,
+            vec![
+                swipe_vel(0.0, 1.5, 3.0),
+                Event::Swipe {
+                    delta: 0.02,
+                    fingers: 3,
+                    elapsed_secs: None,
+                    distance_cm: 0.0,
+                },
+            ],
+        );
+        assert_eq!(batch.given, None);
+        assert_eq!(batch.source, Some(SwipeSource::Gesture));
+
+        let batch = collect(
+            &mut world,
+            vec![
+                swipe_vel(0.0, 1.0, 0.0),
+                swipe_vel(0.0, 1.0, f64::NAN),
+                swipe_vel(0.0, 1.0, -2.0),
+            ],
+        );
+        assert_eq!(batch.source, None);
+        assert_eq!(batch.given, None);
+
+        let batch = collect(
+            &mut world,
+            vec![swipe_vel(-0.1, -2.0, 4.0), Event::TouchpadDown],
+        );
+        assert!(batch.touchpad_down);
+        assert_eq!(batch.source, None);
+        assert_eq!(batch.given, None);
+        assert!(batch.total_delta.abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn swipe_with_velocity_uses_explicit_velocity_and_decay() {
+        let mut app = App::new();
+        let config = Config::try_from("[swipe.gesture]\nfingers_count = 3\n").unwrap();
+        app.insert_resource(config);
+        app.insert_resource(Time::<()>::default());
+        app.add_systems(Update, apply_inertia);
+
+        let strip = app
+            .world_mut()
+            .spawn((
+                LayoutStrip::new(1, 0),
+                Scrolling {
+                    velocity: 2.0,
+                    position: 0.0,
+                    is_user_swiping: false,
+                    last_event: Duration::ZERO,
+                    rubber_band: false,
+                    decay: Some(10.0),
+                    ends: None,
+                },
+            ))
+            .id();
+
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(100));
+        app.update();
+
+        let expected = 2.0 * (-10.0 * 0.1_f64).exp();
+        let actual = app.world().get::<Scrolling>(strip).unwrap().velocity;
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn swipe_with_velocity_scales_delta_and_velocity_by_raw_sensitivity() {
+        use crate::ecs::ActiveDisplayMarker;
+        use crate::manager::Display;
+
+        let mut app = App::new();
+        let config = Config::try_from(
+            "[swipe]\nsensitivity = 0.25\n[swipe.gesture]\nfingers_count = 3\ndirection = \"Natural\"\n",
+        )
+        .unwrap();
+        assert!((config.raw_swipe_sensitivity() - 0.25).abs() < f64::EPSILON);
+        assert!((config.swipe_sensitivity() - 1.25).abs() < f64::EPSILON);
+        app.insert_resource(config);
+        app.insert_resource(Time::<()>::default());
+        app.init_resource::<bevy::ecs::message::Messages<InputEvent>>();
+        app.add_systems(Update, swipe_gesture);
+
+        let display = app
+            .world_mut()
+            .spawn((
+                Display::new(1, IRect::new(0, 0, 1000, 800), 0),
+                ActiveDisplayMarker,
+            ))
+            .id();
+        let strip = app
+            .world_mut()
+            .spawn((
+                LayoutStrip::new(1, 0),
+                Position(bevy::math::IVec2::ZERO),
+                ActiveWorkspaceMarker,
+                bevy::ecs::hierarchy::ChildOf(display),
+            ))
+            .id();
+
+        app.world_mut()
+            .resource_mut::<bevy::ecs::message::Messages<InputEvent>>()
+            .write(InputEvent(Event::SwipeWithVelocity {
+                delta: -0.2,
+                fingers: 3,
+                velocity: -4.0,
+                decay: Some(5.0),
+            }));
+        app.update();
+
+        let scrolling = app.world().get::<Scrolling>(strip).unwrap();
+        // Natural direction negates delta: -0.2 * 1000 * -1.0 * 0.25 = +50.0.
+        assert!(
+            (scrolling.position - 50.0).abs() < 1e-6,
+            "expected position 50.0 (raw 0.25x), got {}",
+            scrolling.position
+        );
+        // Velocity scales by raw sensitivity (0.25), not calibrated (1.25): -4.0 * 0.25 = -1.0.
+        assert!(
+            (scrolling.velocity - (-1.0)).abs() < 1e-6,
+            "expected velocity -1.0 (raw 0.25x), got {}",
+            scrolling.velocity
+        );
+
+        app.world_mut()
+            .resource_mut::<bevy::ecs::message::Messages<InputEvent>>()
+            .write(InputEvent(Event::SwipeWithVelocity {
+                delta: -0.2,
+                fingers: 3,
+                velocity: 2.0,
+                decay: None,
+            }));
+        app.update();
+
+        let scrolling = app.world().get::<Scrolling>(strip).unwrap();
+        assert!(
+            (scrolling.position - 100.0).abs() < 1e-6,
+            "expected position 100.0 (raw 0.25x), got {}",
+            scrolling.position
+        );
+        assert!(
+            (scrolling.velocity - 0.5).abs() < 1e-6,
+            "expected velocity 0.5 (raw 0.25x), got {}",
+            scrolling.velocity
+        );
     }
 }

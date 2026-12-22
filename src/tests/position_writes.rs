@@ -274,6 +274,7 @@ fn a_coasting_strip_is_not_read_until_it_rests() {
         is_user_swiping: false,
         last_event: Duration::ZERO,
         rubber_band: false,
+        decay: None,
         ends: None,
     });
     report(world);
