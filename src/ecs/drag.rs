@@ -133,7 +133,8 @@ struct Drag {
     crossed: bool,
     origin: usize,
     /// Original strip `x` captured the first time [`edge_scroll`] translates a
-    /// strip, so canceling the drag (`Escape`) scrolls each touched strip back.
+    /// strip, so it scrolls back once the column leaves it, or the drag is
+    /// canceled (`Escape`).
     scrolled_offsets: Vec<(Entity, i32)>,
     held: Vec<Entity>,
     _tap_guard: DragFlagGuard,
@@ -520,7 +521,7 @@ type DragStrips<'w, 's> = Query<
         &'static mut LayoutStrip,
         &'static ChildOf,
         &'static Position,
-        Has<RepositionMarker>,
+        Option<&'static RepositionMarker>,
         Has<Scrolling>,
         Has<PreviousStripPosition>,
         Has<SelectedVirtualMarker>,
@@ -675,11 +676,7 @@ fn reorder_column(
             }
         } else if let Some(drag) = press.drag.as_ref() {
             for &(strip_entity, original_x) in &drag.scrolled_offsets {
-                if let Ok((_, _, pos, moving, ..)) = strips.get(strip_entity)
-                    && (pos.0.x != original_x || moving)
-                {
-                    commands.reposition_entity(strip_entity, Origin::new(original_x, pos.0.y));
-                }
+                scroll_back(strip_entity, original_x, &strips, &mut commands);
             }
         }
         debug!(
@@ -711,7 +708,7 @@ fn read_drag_snapshot(
         frame: window.frame(),
         parent_display: parent.parent(),
         parked,
-        layout_moving: moving || scrolling || repositioning || resizing || writing,
+        layout_moving: moving.is_some() || scrolling || repositioning || resizing || writing,
         focused,
     })
 }
@@ -820,20 +817,23 @@ fn apply_drag_move(
     };
     let dest = target.unwrap_or(drag.home);
     let current = press.strip;
-    let drop_slot = strips.get(dest).ok().map(|(strip, _, offset, ..)| {
-        if target.is_some() {
-            slot(
-                strip,
-                (dest == current).then_some(snapshot.index),
-                offset.0.x,
-                snapshot.frame.min.x,
-                &geometry.p0(),
-            )
-        } else {
-            drag.origin
-                .min(strip.len().saturating_sub(usize::from(dest == current)))
-        }
-    });
+    let drop_slot = strips
+        .get(dest)
+        .ok()
+        .map(|(strip, _, offset, target_offset, ..)| {
+            if target.is_some() {
+                slot(
+                    strip,
+                    (dest == current).then_some(snapshot.index),
+                    target_offset.map_or(offset.0, |target| target.0).x,
+                    snapshot.frame.min.x,
+                    &geometry.p0(),
+                )
+            } else {
+                drag.origin
+                    .min(strip.len().saturating_sub(usize::from(dest == current)))
+            }
+        });
 
     if let Some(drop_slot) = drop_slot {
         if dest == current {
@@ -851,6 +851,8 @@ fn apply_drag_move(
                 .width();
             let (_, mut bounds) = geometry.p1();
             size_column(drag, dest, width, &mut bounds, commands);
+            leave_strip(drag, current, strips, commands);
+            press.edge = None;
             press.strip = dest;
             drag.crossed = true;
             debug!(
@@ -861,7 +863,31 @@ fn apply_drag_move(
             );
         }
     }
+    if target.is_none() {
+        leave_strip(drag, drag.home, strips, commands);
+    }
     target
+}
+
+/// Scrolls a strip the dragged column left back to where it was before the
+/// drag scrolled it.
+fn leave_strip(drag: &mut Drag, strip: Entity, strips: &DragStrips, commands: &mut Commands) {
+    if let Some(index) = drag
+        .scrolled_offsets
+        .iter()
+        .position(|(entity, _)| *entity == strip)
+    {
+        let (_, original_x) = drag.scrolled_offsets.remove(index);
+        scroll_back(strip, original_x, strips, commands);
+    }
+}
+
+fn scroll_back(strip: Entity, original_x: i32, strips: &DragStrips, commands: &mut Commands) {
+    if let Ok((_, _, position, target, ..)) = strips.get(strip)
+        && target.map_or(position.0, |target| target.0).x != original_x
+    {
+        commands.reposition_entity(strip, Origin::new(original_x, position.0.y));
+    }
 }
 
 fn destination(
