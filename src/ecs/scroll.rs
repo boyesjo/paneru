@@ -1,5 +1,6 @@
 use bevy::app::{App, Plugin, PreUpdate, Update};
 use bevy::ecs::entity::Entity;
+use bevy::ecs::hierarchy::ChildOf;
 use bevy::ecs::lifecycle::{Insert, Remove};
 use bevy::ecs::message::{Message, MessageReader, MessageWriter};
 use bevy::ecs::observer::On;
@@ -7,12 +8,12 @@ use bevy::ecs::query::{Has, With, Without};
 use bevy::ecs::resource::Resource;
 use bevy::ecs::schedule::IntoScheduleConfigs as _;
 use bevy::ecs::schedule::SystemCondition as _;
-use bevy::ecs::system::{Commands, Local, Populated, Query, Res, ResMut, Single};
+use bevy::ecs::system::{Commands, Local, Populated, Query, Res, ResMut, Single, SystemParam};
 use bevy::math::IRect;
 use bevy::time::Time;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-use tracing::{Level, instrument};
+use tracing::{Level, debug, instrument};
 
 use crate::commands::{Command, Direction, Operation};
 use crate::config::Config;
@@ -21,14 +22,15 @@ use crate::ecs::layout::{Column, LayoutStrip};
 use crate::ecs::params::{ActiveDisplay, Windows};
 use crate::ecs::workspace::PreviousStripPosition;
 use crate::ecs::{
-    ActiveWorkspaceMarker, ManualStripOffset, MissionControlActive, Position, PreUpdateSet,
-    RepositionMarker, Scrolling, SendMessageTrigger, UpdateSet,
+    ActiveDisplayMarker, ActiveWorkspaceMarker, ManualStripOffset, MissionControlActive, Position,
+    PreUpdateSet, RepositionMarker, Scrolling, SelectedVirtualMarker, SendMessageTrigger,
+    UpdateSet,
 };
 use bevy::ecs::schedule::common_conditions::on_message;
 
 use crate::events::{Event, InputEvent};
-use crate::manager::{Window, WindowManager};
-use crate::util::round_px;
+use crate::manager::{Display, Window, WindowManager, origin_from};
+use crate::util::{rect_contains, round_px};
 
 pub struct ScrollEventsPlugin;
 
@@ -281,6 +283,12 @@ impl Plugin for ScrollEventsPlugin {
                     .run_if(mission_control_inactive)
                     .run_if(on_message::<InputEvent>),
                 (
+                    swipe_follows_pointer
+                        .run_if(mission_control_inactive)
+                        .run_if(|config: Res<Config>| {
+                            config.swipe_gesture_follow_pointer() && !config.swipe_gesture_paging()
+                        })
+                        .run_if(on_message::<InputEvent>),
                     swipe_gesture
                         .run_if(mission_control_inactive)
                         .run_if(on_message::<InputEvent>),
@@ -448,6 +456,107 @@ impl SwipeBatch {
             }
         }
         batch
+    }
+}
+
+/// The display under the pointer and the workspace it shows, for
+/// [`swipe_follows_pointer`].
+#[derive(SystemParam)]
+struct PointerDisplay<'w, 's> {
+    window_manager: Res<'w, WindowManager>,
+    displays: Query<'w, 's, (Entity, &'static Display, Has<ActiveDisplayMarker>)>,
+    rows: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static LayoutStrip,
+            &'static ChildOf,
+            Has<ActiveWorkspaceMarker>,
+        ),
+        With<SelectedVirtualMarker>,
+    >,
+}
+
+impl PointerDisplay<'_, '_> {
+    /// Makes both the active ones, unless they are.
+    fn activate(&self, commands: &mut Commands) {
+        let Some(point) = self.window_manager.cursor_position().map(origin_from) else {
+            return;
+        };
+        let Some((display_entity, display, display_active)) = self
+            .displays
+            .iter()
+            .find(|(_, display, _)| rect_contains(display.bounds(), point))
+        else {
+            return;
+        };
+        let display_id = display.id();
+        let Ok(space) = self.window_manager.active_display_space(display_id) else {
+            return;
+        };
+        let Some((row, .., row_active)) = self
+            .rows
+            .iter()
+            .find(|(_, strip, parent, _)| strip.id() == space && parent.parent() == display_entity)
+        else {
+            return;
+        };
+        if !row_active && let Ok(mut entity_commands) = commands.get_entity(row) {
+            debug!("swipe activates workspace {space}");
+            entity_commands.try_insert(ActiveWorkspaceMarker);
+        }
+        if !display_active && let Ok(mut entity_commands) = commands.get_entity(display_entity) {
+            debug!("swipe activates display {display_id}");
+            entity_commands.try_insert(ActiveDisplayMarker);
+        }
+    }
+}
+
+/// What tells a swipe's first movement, for [`swipe_follows_pointer`].
+#[derive(Default)]
+struct SwipeStart {
+    /// Fingers have landed and not moved yet.
+    touched: bool,
+    last_scrolled: Option<Duration>,
+}
+
+/// Makes the display under the pointer, and the workspace it shows, the active
+/// ones as a swipe starts to move, for [`swipe_gesture`] to scroll. Decided
+/// once: the fingers keep that display till they lift, wherever the pointer is
+/// and however long they rest. A modifier scroll has no touch to begin it, so a
+/// pause does.
+#[instrument(level = Level::TRACE, skip_all)]
+fn swipe_follows_pointer(
+    mut messages: MessageReader<InputEvent>,
+    pointer: PointerDisplay,
+    time: Res<Time>,
+    config: Res<Config>,
+    mut commands: Commands,
+    mut start: Local<SwipeStart>,
+) {
+    let now = time.elapsed();
+    let mut starts = false;
+    for InputEvent(event) in messages.read() {
+        match event {
+            Event::TouchpadDown => start.touched = true,
+            Event::TouchpadUp => start.touched = false,
+            Event::Scroll { .. } => {
+                starts |= start
+                    .last_scrolled
+                    .replace(now)
+                    .is_none_or(|last| now.abs_diff(last) > FINGER_LIFT_THRESHOLD);
+            }
+            Event::Swipe { fingers, .. } | Event::SwipeWithVelocity { fingers, .. }
+                if config.swipe_gesture_fingers() == Some(*fingers) =>
+            {
+                starts |= std::mem::take(&mut start.touched);
+            }
+            _ => (),
+        }
+    }
+    if starts {
+        pointer.activate(&mut commands);
     }
 }
 
@@ -1282,7 +1391,6 @@ mod rubber_band_tests {
 
     #[test]
     fn swipe_with_velocity_scales_delta_and_velocity_by_raw_sensitivity() {
-        use crate::ecs::ActiveDisplayMarker;
         use crate::manager::Display;
 
         let mut app = App::new();
