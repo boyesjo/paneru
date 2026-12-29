@@ -32,7 +32,10 @@ use crate::ecs::layout::{
     resize_column_width,
 };
 use crate::ecs::params::{LayoutMotion, Windows};
-use crate::ecs::workspace::{PreviousStripPosition, SnapActivation, VirtualMoveMarker};
+use crate::ecs::workspace::{
+    PreviousStripPosition, SnapActivation, VirtualMoveMarker, clear_restore_focus_guards,
+    spawn_restore_focus_guard,
+};
 use crate::ecs::{
     ActiveDisplayMarker, ActiveWorkspaceMarker, FocusedMarker, ReshuffleAroundMarker, ResizeAnchor,
     SelectedVirtualMarker, SpawnCommandsExt, Unmanaged,
@@ -130,6 +133,8 @@ pub(super) struct LayoutBatch {
 struct FocusChange {
     window: Option<Entity>,
     raise: bool,
+    /// The strip stays where it is, however little of the window shows.
+    in_place: bool,
 }
 
 pub(super) struct InitialColumnWidth {
@@ -140,7 +145,22 @@ pub(super) struct InitialColumnWidth {
 impl LayoutBatch {
     pub(super) fn set_focus(&mut self, window: Option<Entity>, raise: bool) {
         self.focused = window;
-        self.focus_change = Some(FocusChange { window, raise });
+        self.focus_change = Some(FocusChange {
+            window,
+            raise,
+            in_place: false,
+        });
+    }
+
+    fn set_focus_in_place(&mut self, window: Entity) {
+        self.focused = Some(window);
+        self.focus_change = Some(FocusChange {
+            window: Some(window),
+            raise: true,
+            in_place: true,
+        });
+        // An earlier op's wish to have the window exposed, which this overrides.
+        self.ensure_visible = None;
     }
 
     pub(super) fn width_ratio(&self, entity: Entity, windows: &Windows) -> Option<f64> {
@@ -285,6 +305,12 @@ impl LayoutBatch {
 
         if let Some(change) = self.focus_change.take() {
             if let Some(window) = change.window {
+                // A guard left by an earlier focus would keep this one from
+                // exposing its window.
+                clear_restore_focus_guards(commands);
+                if change.in_place {
+                    spawn_restore_focus_guard(window, commands);
+                }
                 commands.focus_entity(window, change.raise);
             } else if let Some(window) = original_focus
                 && let Ok(mut entity_commands) = commands.get_entity(window)
@@ -555,6 +581,10 @@ fn apply(
         LayoutOp::Focus(_) => {
             let entity = entity.expect("Focus names a window");
             ctx.batch.set_focus(Some(entity), true);
+        }
+        LayoutOp::FocusInPlace(_) => {
+            ctx.batch
+                .set_focus_in_place(entity.expect("FocusInPlace names a window"));
         }
         LayoutOp::Swap(_, other) => apply_swap(entity.expect("Swap names a window"), other, ctx)?,
         LayoutOp::MoveToWorkspace {

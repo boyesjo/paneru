@@ -248,7 +248,8 @@ pub(crate) struct PreviousStripPosition {
 /// strip was already placed at its saved origin, so without this guard
 /// `autocenter_window_on_focus` and `window_focused_trigger`'s reshuffle would
 /// slide the strip away again (a visible wiggle on every switch); both skip
-/// the named entity while this marker exists. It is despawned once focus
+/// the named entity while this marker exists. The `FocusInPlace` layout op
+/// uses it the same way, for a strip its client has placed. It is despawned once focus
 /// moves elsewhere, or expires via `timeout_ticker`.
 #[derive(Component, Debug)]
 pub(crate) struct RestoreFocusMarker {
@@ -260,9 +261,22 @@ pub(crate) struct RestoreFocusMarker {
 /// normal expose-reshuffle back.
 const RESTORE_FOCUS_GUARD_TIMEOUT: Duration = Duration::from_secs(2);
 
-fn spawn_restore_focus_guard(entity: Entity, commands: &mut Commands) {
+pub(super) fn spawn_restore_focus_guard(entity: Entity, commands: &mut Commands) {
     let timeout = Timeout::new(RESTORE_FOCUS_GUARD_TIMEOUT, None, commands);
     commands.spawn((timeout, RestoreFocusMarker { entity }));
+}
+
+/// Ends every guard, for a focus asked for since that is to expose its window.
+pub(super) fn clear_restore_focus_guards(commands: &mut Commands) {
+    commands.queue(|world: &mut World| {
+        let guards: Vec<Entity> = world
+            .query_filtered::<Entity, With<RestoreFocusMarker>>()
+            .iter(world)
+            .collect();
+        for guard in guards {
+            world.despawn(guard);
+        }
+    });
 }
 
 /// Guard spawned when `show_active_workspace` writes a restored strip's

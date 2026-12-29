@@ -1,5 +1,8 @@
+use std::time::Duration;
+
 use bevy::prelude::*;
 
+use crate::assert_focused;
 use crate::config::Config;
 use crate::ecs::layout::LayoutStrip;
 use crate::ecs::{ActiveDisplayMarker, ActiveWorkspaceMarker};
@@ -2571,4 +2574,165 @@ fn test_layout_batch_place_float_then_place_onto_keeps_onto_width_share() {
         (width_share(1, harness.world()) - 0.75).abs() < 0.02,
         "re-placing a just-tiled float onto a column must preserve the target's width share"
     );
+}
+
+/// Five 400 px windows on a 1024 px display, window 2 focused, the strip then
+/// left with window 0 more than half off the left edge: further than
+/// `window_hidden_ratio` leaves a window focus goes to.
+fn strip_left_with_the_first_window_hanging_off(
+    auto_center: bool,
+) -> crate::tests::harness::TestHarness {
+    use crate::config::MainOptions;
+    use crate::ecs::Position;
+    use crate::manager::Origin;
+    use crate::tests::TEST_MENUBAR_HEIGHT;
+    use crate::tests::harness::TestHarness;
+    use crate::types::windowset::LayoutOp;
+
+    let config: Config = (
+        MainOptions {
+            animation_speed: Some(10000.0),
+            auto_center: Some(auto_center),
+            window_hidden_ratio: Some(0.15),
+            ..Default::default()
+        },
+        vec![],
+    )
+        .into();
+    let mut harness = TestHarness::new().with_config(config).with_windows(5);
+    harness.run(vec![Event::MenuOpened { window_id: 0 }]);
+    apply_layout(&mut harness, vec![LayoutOp::Focus(2)]);
+    // Any guard of the start's own is out of the way.
+    harness.advance(Duration::from_secs(3));
+
+    let world = harness.world();
+    let strip = world
+        .query_filtered::<Entity, (With<LayoutStrip>, With<ActiveWorkspaceMarker>)>()
+        .single(world)
+        .expect("one active strip");
+    world
+        .entity_mut(strip)
+        .insert(Position(Origin::new(HANGING_OFF, TEST_MENUBAR_HEIGHT)));
+    harness.advance(Duration::from_millis(500));
+    assert_focused!(harness.world(), 2);
+    assert_eq!(first_window_x(&mut harness), HANGING_OFF, "test setup");
+    harness
+}
+
+const HANGING_OFF: i32 = -250;
+
+fn first_window_x(harness: &mut crate::tests::harness::TestHarness) -> i32 {
+    let world = harness.world();
+    let entity = crate::tests::find_window_entity(0, world);
+    world
+        .get::<crate::manager::Window>(entity)
+        .expect("window 0")
+        .frame()
+        .min
+        .x
+}
+
+#[test]
+fn test_focus_in_place_leaves_the_strip_where_it_is() {
+    use crate::types::windowset::LayoutOp;
+    use crate::types::wire::OpOutcome;
+
+    for auto_center in [false, true] {
+        let mut harness = strip_left_with_the_first_window_hanging_off(auto_center);
+        assert_eq!(
+            apply_answered(&mut harness, vec![LayoutOp::FocusInPlace(0)]),
+            vec![OpOutcome::Applied]
+        );
+        assert_focused!(harness.world(), 0);
+        // macOS acknowledges a focus late, and may say it twice.
+        for _ in 0..2 {
+            harness
+                .world()
+                .write_message(Event::WindowFocused { window_id: 0 });
+            harness.advance(Duration::from_millis(500));
+        }
+        assert_focused!(harness.world(), 0);
+        assert_eq!(first_window_x(&mut harness), HANGING_OFF);
+
+        // The same focus asked for plainly moves the strip.
+        let mut harness = strip_left_with_the_first_window_hanging_off(auto_center);
+        apply_layout(&mut harness, vec![LayoutOp::Focus(0)]);
+        assert_focused!(harness.world(), 0);
+        assert!(first_window_x(&mut harness) >= 0);
+    }
+}
+
+#[test]
+fn test_the_last_focus_of_a_batch_says_whether_the_strip_moves() {
+    use crate::types::windowset::LayoutOp;
+
+    let mut harness = strip_left_with_the_first_window_hanging_off(false);
+    apply_layout(
+        &mut harness,
+        vec![LayoutOp::FocusInPlace(0), LayoutOp::Focus(0)],
+    );
+    assert_focused!(harness.world(), 0);
+    assert_eq!(first_window_x(&mut harness), 0);
+
+    let mut harness = strip_left_with_the_first_window_hanging_off(false);
+    apply_layout(
+        &mut harness,
+        vec![LayoutOp::Focus(0), LayoutOp::FocusInPlace(0)],
+    );
+    assert_focused!(harness.world(), 0);
+    assert_eq!(first_window_x(&mut harness), HANGING_OFF);
+}
+
+/// Focus given in place holds the strip only for that focus: going away and
+/// straight back, or clicking the window, exposes it as ever.
+#[test]
+fn test_focus_in_place_does_not_hold_the_strip_against_a_later_focus() {
+    use crate::events::MouseButton;
+    use crate::platform::Modifiers;
+    use crate::types::windowset::LayoutOp;
+    use objc2_core_foundation::CGPoint;
+
+    let mut harness = strip_left_with_the_first_window_hanging_off(false);
+    apply_layout(&mut harness, vec![LayoutOp::FocusInPlace(0)]);
+    // A frame apart, sooner than macOS says anything of either.
+    for op in [LayoutOp::FocusInPlace(1), LayoutOp::Focus(0)] {
+        harness.world().write_message(Event::Command {
+            command: crate::commands::Command::Layout(vec![op]),
+        });
+        harness.app.update();
+    }
+    harness.advance(Duration::from_millis(500));
+    assert_focused!(harness.world(), 0);
+    assert_eq!(first_window_x(&mut harness), 0, "focused again");
+
+    let mut harness = strip_left_with_the_first_window_hanging_off(false);
+    apply_layout(&mut harness, vec![LayoutOp::FocusInPlace(0)]);
+    let point = CGPoint { x: 50.0, y: 300.0 };
+    harness.world().write_message(Event::MouseDown {
+        point,
+        button: MouseButton::Left,
+        modifiers: Modifiers::empty(),
+    });
+    harness.advance(Duration::from_millis(100));
+    harness.world().write_message(Event::MouseUp {
+        point,
+        button: MouseButton::Left,
+        modifiers: Modifiers::empty(),
+    });
+    harness.advance(Duration::from_millis(500));
+    assert_eq!(first_window_x(&mut harness), 0, "clicked");
+}
+
+#[test]
+fn test_focus_in_place_refuses_a_window_that_is_gone() {
+    use crate::types::windowset::LayoutOp;
+    use crate::types::wire::OpOutcome;
+
+    let mut harness = strip_left_with_the_first_window_hanging_off(false);
+    assert_eq!(
+        apply_answered(&mut harness, vec![LayoutOp::FocusInPlace(9999)]),
+        vec![OpOutcome::Refused("window 9999 is gone".to_string())]
+    );
+    assert_focused!(harness.world(), 2);
+    assert_eq!(first_window_x(&mut harness), HANGING_OFF);
 }

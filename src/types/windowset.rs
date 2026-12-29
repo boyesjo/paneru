@@ -29,6 +29,10 @@ pub type WinID = i32;
 pub enum LayoutOp {
     /// Give `window` the focus.
     Focus(WinID),
+    /// Focuses and raises a window with the strip left exactly where it is,
+    /// however little of the window that shows: for a client that has just
+    /// scrolled the strip there itself.
+    FocusInPlace(WinID),
     /// Exchange the two windows' positions in the layout.
     Swap(WinID, WinID),
     /// Send `window` to a virtual workspace, optionally following it there.
@@ -104,6 +108,7 @@ impl LayoutOp {
     pub fn target(&self) -> Option<WinID> {
         match self {
             LayoutOp::Focus(window)
+            | LayoutOp::FocusInPlace(window)
             | LayoutOp::Swap(window, _)
             | LayoutOp::Unstack(window)
             | LayoutOp::MoveToWorkspace { window, .. }
@@ -1523,6 +1528,7 @@ mod tests {
     #[test]
     fn ops_naming_a_window_expose_it_for_resolution() {
         assert_eq!(LayoutOp::Focus(4).target(), Some(4));
+        assert_eq!(LayoutOp::FocusInPlace(4).target(), Some(4));
         assert_eq!(
             LayoutOp::Stack {
                 window: 4,

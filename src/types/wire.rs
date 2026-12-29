@@ -277,6 +277,7 @@ mod tests {
             Direction::East,
         ))));
         round_trip(&Request::Apply(vec![LayoutOp::Focus(7)]));
+        round_trip(&Request::Apply(vec![LayoutOp::FocusInPlace(7)]));
         round_trip(&Request::AwaitLayout);
         round_trip(&Response::LayoutWaitComplete);
         round_trip(&Request::Query(StateQueryKind::Active));
