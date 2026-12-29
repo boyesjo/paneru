@@ -2897,7 +2897,7 @@ dependencies = [
 
 [[package]]
 name = "paneru"
-version = "0.6.1+switcher.56"
+version = "0.6.1+switcher.57"
 dependencies = [
  "accessibility-sys",
  "arc-swap",
